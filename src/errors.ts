@@ -427,14 +427,23 @@ async function readBuckets(
 		// A transient failure — the connection, a timeout, throttling, a 5xx of the API itself —
 		// gets two more attempts within the same budget before the run gives up on the page. One
 		// dropped request must not fail the whole watch, as it did before this retry existed.
+		let lastTransient: WatchError | undefined;
 		for (let attempt = 0; attempt < TRANSIENT_ATTEMPTS; attempt += 1) {
-			if (reads >= MAX_ANALYTICS_READS || signal.aborted) return null;
+			// A signal that fired mid-fetch must not degrade into the incomplete-pagination
+			// path: the accurate alert is the transient failure it interrupted, and the
+			// operator reads what actually happened.
+			if (signal.aborted) {
+				if (lastTransient) throw lastTransient;
+				return null;
+			}
+			if (reads >= MAX_ANALYTICS_READS) return null;
 			reads += 1;
 			try {
 				return await readBucketPage(scope, token, from, to, send, signal);
 			} catch (error) {
 				if (!(error instanceof WatchError) || !error.transient) throw error;
 				if (attempt === TRANSIENT_ATTEMPTS - 1) throw error;
+				lastTransient = error;
 			}
 		}
 		return null;
