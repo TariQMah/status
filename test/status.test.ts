@@ -855,6 +855,44 @@ describe("the error watch", () => {
 		]);
 	});
 
+	it("retries a transient analytics failure instead of failing the watch", async () => {
+		const { sent, watch } = watcher();
+		// One unreadable answer, then a healthy one: the retry reads the window and nothing alerts.
+		await answer(GRAPHQL, { body: "not json", times: 1 });
+		expect(await watch(Q)).toEqual({ ran: true, findings: [], alerted: [] });
+		expect(sent).toEqual([]);
+		expect(await (await control("/__hits")).json()).toEqual({ [GRAPHQL]: 2 });
+	});
+
+	it("gives up after three attempts when the analytics stay unreachable", async () => {
+		const { sent, watch } = watcher();
+		await answer(GRAPHQL, { body: "not json" });
+		expect((await watch(Q)).alerted).toEqual(["watch"]);
+		expect(sent[0]?.text).toEqual(
+			expect.stringContaining(
+				"The error watch couldn't run: The analytics API couldn't be reached.",
+			),
+		);
+		expect(await (await control("/__hits")).json()).toEqual({ [GRAPHQL]: 3 });
+	});
+
+	it("does not retry a failure the next attempt cannot fix", async () => {
+		const { watch } = watcher();
+		// A wrong token or a bad query answers the same way every time: no retry is spent on it.
+		await answer(GRAPHQL, { status: 403, body: "{}" });
+		expect((await watch(Q)).alerted).toEqual(["watch"]);
+		expect(await (await control("/__hits")).json()).toEqual({ [GRAPHQL]: 1 });
+	});
+
+	it("retries an answer of the API's own making", async () => {
+		const { sent, watch } = watcher();
+		// A 5xx of the analytics API itself is as transient as a dropped connection.
+		await answer(GRAPHQL, { status: 520, body: "error", times: 1 });
+		expect(await watch(Q)).toEqual({ ran: true, findings: [], alerted: [] });
+		expect(sent).toEqual([]);
+		expect(await (await control("/__hits")).json()).toEqual({ [GRAPHQL]: 2 });
+	});
+
 	it("counts a minute bucket that arrives on the next read once, and alerts once", async () => {
 		const { sent, watch } = watcher();
 		const lateMinute = Q - LAG_MS - 2 * MINUTE;

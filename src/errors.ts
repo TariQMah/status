@@ -34,6 +34,8 @@ const KEEP_MS = 90 * 24 * HOUR;
 const GRAPHQL_LIMIT = 1000;
 /** Leave room for the service checks and D1 operations in the same scheduled invocation. */
 const MAX_ANALYTICS_READS = 31;
+/** Attempts one page read gets when the failure looks transient: the first, plus two retries. */
+const TRANSIENT_ATTEMPTS = 3;
 
 const ID = /^[0-9a-f]{32}$/;
 const HOST = /^[a-z0-9.-]{1,253}$/;
@@ -232,9 +234,20 @@ interface Answer {
 	errors?: { message?: string }[] | null;
 }
 
-/** Thrown when the analytics can't be read. Its message names the answer, never the token. */
+/**
+ * Thrown when the analytics can't be read. Its message names the answer, never the token.
+ * `transient` marks the failures another attempt right away may survive — a dropped connection,
+ * a timeout, throttling or a 5xx of the API itself — as opposed to a wrong token or a bad query,
+ * which fail every attempt the same way.
+ */
 export class WatchError extends Error {
 	override name = "WatchError";
+	constructor(
+		message: string,
+		readonly transient = false,
+	) {
+		super(message);
+	}
 }
 
 /** A host as the request named it, without the port a client may have added. */
@@ -362,12 +375,20 @@ async function readBucketPage(
 		});
 		if (!response.ok) {
 			await response.body?.cancel();
-			throw new WatchError(`The analytics API answered ${response.status}.`);
+			throw new WatchError(
+				`The analytics API answered ${response.status}.`,
+				response.status === 408 || response.status === 429 || response.status >= 500,
+			);
 		}
 		answer = await response.json();
 	} catch (error) {
 		if (error instanceof WatchError) throw error;
-		throw new WatchError("The analytics API couldn't be reached.");
+		throw new WatchError(
+			error instanceof Error && error.name === "TimeoutError"
+				? "The analytics API didn't answer in time."
+				: "The analytics API couldn't be reached.",
+			true,
+		);
 	}
 	if (answer.errors && answer.errors.length > 0) {
 		// GraphQL's messages say what was wrong with the query or the token's rights, not data.
@@ -402,10 +423,21 @@ async function readBuckets(
 ) {
 	const signal = AbortSignal.timeout(20_000);
 	let reads = 0;
-	const read = (scope: ErrorWatch, from: number, to: number) => {
-		if (reads >= MAX_ANALYTICS_READS || signal.aborted) return Promise.resolve(null);
-		reads += 1;
-		return readBucketPage(scope, token, from, to, send, signal);
+	const read = async (scope: ErrorWatch, from: number, to: number) => {
+		// A transient failure — the connection, a timeout, throttling, a 5xx of the API itself —
+		// gets two more attempts within the same budget before the run gives up on the page. One
+		// dropped request must not fail the whole watch, as it did before this retry existed.
+		for (let attempt = 0; attempt < TRANSIENT_ATTEMPTS; attempt += 1) {
+			if (reads >= MAX_ANALYTICS_READS || signal.aborted) return null;
+			reads += 1;
+			try {
+				return await readBucketPage(scope, token, from, to, send, signal);
+			} catch (error) {
+				if (!(error instanceof WatchError) || !error.transient) throw error;
+				if (attempt === TRANSIENT_ATTEMPTS - 1) throw error;
+			}
+		}
+		return null;
 	};
 	const whole = await read(watch, start, end);
 	if (whole !== null) return { watch, buckets: whole, incomplete: false };
