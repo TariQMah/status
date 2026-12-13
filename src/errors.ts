@@ -36,6 +36,8 @@ const GRAPHQL_LIMIT = 1000;
 const MAX_ANALYTICS_READS = 31;
 /** Attempts one page read gets when the failure looks transient: the first, plus two retries. */
 const TRANSIENT_ATTEMPTS = 3;
+/** How long a retry waits after a 429, so the throttling has a chance to lift. */
+const THROTTLE_PAUSE_MS = 1_000;
 
 const ID = /^[0-9a-f]{32}$/;
 const HOST = /^[a-z0-9.-]{1,253}$/;
@@ -245,6 +247,8 @@ export class WatchError extends Error {
 	constructor(
 		message: string,
 		readonly transient = false,
+		/** A 429: retrying the very next moment asks for the same answer, so the retry waits first. */
+		readonly throttled = false,
 	) {
 		super(message);
 	}
@@ -378,6 +382,7 @@ async function readBucketPage(
 			throw new WatchError(
 				`The analytics API answered ${response.status}.`,
 				response.status === 408 || response.status === 429 || response.status >= 500,
+				response.status === 429,
 			);
 		}
 		answer = await response.json();
@@ -444,6 +449,22 @@ async function readBuckets(
 				if (!(error instanceof WatchError) || !error.transient) throw error;
 				if (attempt === TRANSIENT_ATTEMPTS - 1) throw error;
 				lastTransient = error;
+				// Throttling answers the same way to an immediate retry: wait a moment first,
+				// still inside the run's shared budget — an abort ends the wait early, and the
+				// loop's check above then rethrows the throttling as the run's failure.
+				if (error.throttled) {
+					await new Promise<void>((resolve) => {
+						const timer = setTimeout(resolve, THROTTLE_PAUSE_MS);
+						signal.addEventListener(
+							"abort",
+							() => {
+								clearTimeout(timer);
+								resolve();
+							},
+							{ once: true },
+						);
+					});
+				}
 			}
 		}
 		return null;

@@ -893,6 +893,27 @@ describe("the error watch", () => {
 		expect(await (await control("/__hits")).json()).toEqual({ [GRAPHQL]: 2 });
 	});
 
+	it("waits a moment before retrying throttling, then recovers", async () => {
+		const { sent, watch } = watcher();
+		// A 429 retried the very next moment would ask for the same answer: the retry waits
+		// about a second first, inside the run's budget, and the healthy answer is still read.
+		await answer(GRAPHQL, { status: 429, body: "error", times: 1 });
+		const started = Date.now();
+		expect(await watch(Q)).toEqual({ ran: true, findings: [], alerted: [] });
+		expect(Date.now() - started).toBeGreaterThanOrEqual(900);
+		expect(sent).toEqual([]);
+		expect(await (await control("/__hits")).json()).toEqual({ [GRAPHQL]: 2 });
+	});
+
+	it("does not wait for a failure that is not throttling", async () => {
+		const { watch } = watcher();
+		// The pause is for throttling only: a 5xx retry runs right away.
+		await answer(GRAPHQL, { status: 520, body: "error", times: 1 });
+		const started = Date.now();
+		expect(await watch(Q)).toEqual({ ran: true, findings: [], alerted: [] });
+		expect(Date.now() - started).toBeLessThan(900);
+	});
+
 	it("counts a minute bucket that arrives on the next read once, and alerts once", async () => {
 		const { sent, watch } = watcher();
 		const lateMinute = Q - LAG_MS - 2 * MINUTE;
