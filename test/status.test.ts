@@ -906,7 +906,9 @@ describe("the error watch", () => {
 		});
 		expect(logged.join("\n")).not.toContain("tok-ABCDEF");
 		expect(await rows("SELECT text FROM error_alert")).toEqual([
-			{ text: "The error watch couldn't run: The analytics API couldn't be reached." },
+			{
+				text: "The error watch couldn't run: The analytics API couldn't be reached (too-many-subrequests).",
+			},
 		]);
 	});
 

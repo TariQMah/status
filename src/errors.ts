@@ -416,11 +416,14 @@ async function readBucketPage(
 		if (error instanceof WatchError) throw error;
 		// The kind of failure, never its text: it says whether the connection dropped, the Worker
 		// ran out of subrequests, or the fetch was refused, which the alert text can't.
-		console.error(JSON.stringify({ errorWatchFetch: fetchFailureKind(error) }));
+		const failure = fetchFailureKind(error);
+		console.error(JSON.stringify({ errorWatchFetch: failure }));
+		// The category is a fixed label, so the alert can carry it too: the email and the
+		// error_alert row then say what kind of failure it was without anyone reading the logs.
 		throw new WatchError(
 			error instanceof Error && error.name === "TimeoutError"
 				? "The analytics API didn't answer in time."
-				: "The analytics API couldn't be reached.",
+				: `The analytics API couldn't be reached (${failure.kind}).`,
 			true,
 		);
 	}
