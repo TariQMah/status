@@ -5,7 +5,14 @@ import { ALERT_RETRY_MS, messageFor } from "../src/alerts";
 import { brandOf, userAgentOf } from "../src/brand";
 import { checkOnce, check as checkService } from "../src/check";
 import { ConfigError, type Service, servicesOf } from "../src/config";
-import { errorWatchOf, LAG_MS, QUIET_MS, WINDOW_MS, watchErrors } from "../src/errors";
+import {
+	errorWatchOf,
+	fetchFailureKind,
+	LAG_MS,
+	QUIET_MS,
+	WINDOW_MS,
+	watchErrors,
+} from "../src/errors";
 import { type MonitorEnv, tick } from "../src/monitor";
 import { percent } from "../src/page";
 import { statusData } from "../src/status";
@@ -864,16 +871,54 @@ describe("the error watch", () => {
 		expect(await (await control("/__hits")).json()).toEqual({ [GRAPHQL]: 2 });
 	});
 
-	it("gives up after three attempts when the analytics stay unreachable", async () => {
+	it("gives up after three attempts when the analytics stay unreadable", async () => {
 		const { sent, watch } = watcher();
 		await answer(GRAPHQL, { body: "not json" });
 		expect((await watch(Q)).alerted).toEqual(["watch"]);
+		// An answer that isn't JSON is named as such, not as a connection that couldn't be made.
 		expect(sent[0]?.text).toEqual(
 			expect.stringContaining(
-				"The error watch couldn't run: The analytics API couldn't be reached.",
+				"The error watch couldn't run: The analytics API answered with data it couldn't read.",
 			),
 		);
 		expect(await (await control("/__hits")).json()).toEqual({ [GRAPHQL]: 3 });
+	});
+
+	it("logs a thrown fetch as fixed labels and never its text", async () => {
+		const logged: string[] = [];
+		const spy = vi.spyOn(console, "error").mockImplementation((line: unknown) => {
+			logged.push(String(line));
+		});
+		const secret = "Bearer tok-ABCDEF0123456789";
+		const send = (async () => {
+			throw new Error(`Too many subrequests while sending ${secret}`);
+		}) as unknown as typeof fetch;
+		try {
+			const report = await watchErrors(watchEnv(), Q, async () => {}, send);
+			expect(report.alerted).toEqual(["watch"]);
+		} finally {
+			spy.mockRestore();
+		}
+		const lines = logged.filter((line) => line.includes("errorWatchFetch"));
+		expect(lines).toHaveLength(3);
+		expect(JSON.parse(lines[0] ?? "{}")).toEqual({
+			errorWatchFetch: { name: "Error", kind: "too-many-subrequests" },
+		});
+		expect(logged.join("\n")).not.toContain("tok-ABCDEF");
+		expect(await rows("SELECT text FROM error_alert")).toEqual([
+			{ text: "The error watch couldn't run: The analytics API couldn't be reached." },
+		]);
+	});
+
+	it("names an unknown failure as unknown", () => {
+		const odd = new Error("something else entirely");
+		odd.name = "WeirdError";
+		expect(fetchFailureKind(odd)).toEqual({ name: "other", kind: "unknown" });
+		expect(fetchFailureKind("text")).toEqual({ name: "other", kind: "unknown" });
+		expect(fetchFailureKind(new TypeError("Network connection lost."))).toEqual({
+			name: "TypeError",
+			kind: "connection",
+		});
 	});
 
 	it("does not retry a failure the next attempt cannot fix", async () => {

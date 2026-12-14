@@ -254,6 +254,25 @@ export class WatchError extends Error {
 	}
 }
 
+/**
+ * A failed fetch as fixed labels for the logs. An exception's own text may carry anything, so
+ * only known names pass through and the message is reduced to a category.
+ */
+export function fetchFailureKind(error: unknown): { name: string; kind: string } {
+	const names = ["TypeError", "TimeoutError", "AbortError", "RangeError", "Error"];
+	const name = error instanceof Error && names.includes(error.name) ? error.name : "other";
+	const message = error instanceof Error ? error.message : "";
+	const kinds: [RegExp, string][] = [
+		[/subrequest/i, "too-many-subrequests"],
+		[/timed? ?out|timeout/i, "timeout"],
+		[/abort/i, "aborted"],
+		[/dns|resolve|lookup/i, "dns"],
+		[/connection|network|socket|reset|closed/i, "connection"],
+		[/fetch failed|failed to fetch/i, "fetch-failed"],
+	];
+	return { name, kind: kinds.find(([pattern]) => pattern.test(message))?.[1] ?? "unknown" };
+}
+
 /** A host as the request named it, without the port a client may have added. */
 function hostOf(value: string): string {
 	return value.toLowerCase().replace(/:(?:80|443)$/, "");
@@ -385,9 +404,19 @@ async function readBucketPage(
 				response.status === 429,
 			);
 		}
-		answer = await response.json();
+		try {
+			answer = await response.json();
+		} catch (error) {
+			// Only a body that isn't JSON. A connection lost while reading the body is a connection
+			// failure, and falls through to the outer catch like one.
+			if (!(error instanceof SyntaxError)) throw error;
+			throw new WatchError("The analytics API answered with data it couldn't read.", true);
+		}
 	} catch (error) {
 		if (error instanceof WatchError) throw error;
+		// The kind of failure, never its text: it says whether the connection dropped, the Worker
+		// ran out of subrequests, or the fetch was refused, which the alert text can't.
+		console.error(JSON.stringify({ errorWatchFetch: fetchFailureKind(error) }));
 		throw new WatchError(
 			error instanceof Error && error.name === "TimeoutError"
 				? "The analytics API didn't answer in time."
